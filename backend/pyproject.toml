@@ -1,0 +1,17 @@
+[project]
+name = "hiip-backend"
+version = "0.1.0"
+description = "HIIP backend del piloto (monolito modular hexagonal)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# B008: la llamada en el default es el idioma de FastAPI para Depends().
+ignore = ["B008"]
