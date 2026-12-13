@@ -1,0 +1,174 @@
+name: hiip
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://hiip:${POSTGRES_PASSWORD:-hiip}@db:5432/hiip
+  REDIS_URL: redis://redis:6379/0
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USER: neo4j
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-me-local}
+  PLAN_YEAR: ${PLAN_YEAR:-2026}
+  CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+  GENERATION_ADAPTER: ${GENERATION_ADAPTER:-reglas}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_ENDPOINT: http://langfuse-web:3000/api/public/otel
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: hiip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hiip}
+      POSTGRES_DB: hiip
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infrastructure/docker/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hiip -d hiip"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-change-me-local}
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4jdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p $$NEO4J_PASSWORD 'RETURN 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  api:
+    build: ./backend
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *backend-env
+    volumes:
+      - ./data:/code/data
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # Misma imagen que api: el monolito en modo tarea.
+  worker:
+    build: ./backend
+    command: celery -A app.worker:celery_app worker --loglevel=INFO -Q ingesta,conocimiento,simulacion
+    environment:
+      <<: *backend-env
+    volumes:
+      - ./data:/code/data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      API_PROXY_TARGET: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # ---------- Perfil opcional: observability (Corte 4) ----------
+  clickhouse:
+    profiles: ["observability"]
+    image: clickhouse/clickhouse-server:24
+    volumes:
+      - clickhousedata:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    profiles: ["observability"]
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-langfuse}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-local}
+    volumes:
+      - miniodata:/data
+
+  langfuse-web:
+    profiles: ["observability"]
+    image: langfuse/langfuse:3
+    ports:
+      - "3010:3000"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      # Verificar contra la documentacion vigente de self-hosting de Langfuse v3
+      # al activar el perfil (Corte 4). Si no encaja, registrar bloqueo en ADR-018.
+      DATABASE_URL: postgresql://hiip:${POSTGRES_PASSWORD:-hiip}@db:5432/langfuse
+      CLICKHOUSE_URL: http://clickhouse:8123
+      REDIS_CONNECTION_STRING: redis://redis:6379/1
+      NEXTAUTH_URL: http://localhost:3010
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me-local}
+      SALT: ${LANGFUSE_SALT:-change-me-local}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_ENABLED: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-langfuse}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-change-me-local}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+
+  langfuse-worker:
+    profiles: ["observability"]
+    image: langfuse/langfuse-worker:3
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://hiip:${POSTGRES_PASSWORD:-hiip}@db:5432/langfuse
+      CLICKHOUSE_URL: http://clickhouse:8123
+      REDIS_CONNECTION_STRING: redis://redis:6379/1
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me-local}
+      SALT: ${LANGFUSE_SALT:-change-me-local}
+      LANGFUSE_S3_EVENT_UPLOAD_ENABLED: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-langfuse}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-change-me-local}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+
+volumes:
+  pgdata:
+  redisdata:
+  neo4jdata:
+  clickhousedata:
+  miniodata:
